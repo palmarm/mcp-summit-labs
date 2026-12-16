@@ -1,4 +1,4 @@
-# Concept: MCP architecture
+# MCP Summit Labs architecture
 
 ## Objectives
 
@@ -13,13 +13,18 @@ and asynchronous TypeScript functions.
 ## Architecture
 
 The host coordinates user interaction and client connections. A client handles
-the protocol session with a particular server. The server provides capabilities
-through that session. These roles follow the
+protocol exchanges with a server. The server provides capabilities through
+those exchanges. These roles follow the
 [MCP architecture specification](https://modelcontextprotocol.io/specification/2025-11-25/architecture).
-The original stdio server implements six tools; the independent HTTP server
-registers only three monitoring tools. Neither registers prompts or resources.
-Lab 4 adds an operations controller as a host application and a Gemini agent
-whose planner selects tools while local code enforces policy.
+
+| Entry point | Protocol path | Tool catalog |
+| --- | --- | --- |
+| [Stdio](../../src/index.ts) | Client-launched child process with tested `2025-11-25` initialization. MCP messages use stdout and diagnostics use stderr. | `add_numbers`, `server_health`, `system_info`, `memory_usage`, `disk_usage`, `write_lab_note`. The note tool is advertised even when writes are disabled, which is the default. |
+| [Streamable HTTP](../../src/http.ts) | Independent listener at `http://127.0.0.1:3100/mcp` by default. Stateless POST exchanges pin `2026-07-28`. | `system_info`, `memory_usage`, `disk_usage`. |
+
+The controller and agent allow only the three monitoring tools on either
+transport. The protocols below show the paths exercised by the repository's
+clients and tests.
 
 ```mermaid
 sequenceDiagram
@@ -58,22 +63,23 @@ sequenceDiagram
     H-->>C: Validated tool result
 ```
 
-There is no HTTP session ID or legacy fallback on this endpoint. The independent
-listener survives client closure; the stdio child is owned by its client. These
-are the repository's supported/tested paths, not a claim that every version or
-transport supported by the SDK is enabled.
+The HTTP endpoint rejects legacy requests and handles each POST independently.
+The listener survives client closure, while the stdio client owns its child
+process.
 
-Invalid arguments produce a validation
-result without running the collector. Tool errors (`isError: true`) are distinct
-from a JSON-RPC `error` envelope; the tests explicitly inspect the former while
-requiring normal calls to have no protocol error envelope.
+Invalid monitoring arguments are rejected before collection. A collector
+failure returns a tool result with `isError: true` and a safe message. Protocol
+errors use a JSON-RPC `error` envelope.
 
 ## Implementation
 
-[src/index.ts](../../src/index.ts) owns server creation and the stdio transport.
-[src/monitoring-tools.ts](../../src/monitoring-tools.ts) adds three registrations
-to that same server. Each tool registration links a name and contract to code;
-registration alone does not execute a tool.
+| Component | Responsibility |
+| --- | --- |
+| [Monitoring registration](../../src/monitoring-tools.ts) and [collectors](../../src/monitoring.ts) | Both servers share the schemas, structured results, and OS reads. Metric definitions and examples live in [Lab 2](../lab-02-devops-monitoring.md). |
+| [Note registration](../../src/note-tools.ts) and [note service](../../src/lab-notes.ts) | Stdio-only capability gated by an explicit startup flag on supported local Linux filesystems. [Lab 3](../lab-03-mcp-security.md) covers storage, audit, and failure handling. |
+| [HTTP server](../../src/http-server.ts) and [policy](../../src/http-policy.ts) | SDK `createMcpHandler` with Node `toNodeHandler`, a fresh server instance per exchange, and local request guards and limits. |
+| [Controller](../../src/controller/runner.ts) and [evaluator](../../src/controller/evaluator.ts) | Discover and call the required tools, validate structured evidence, and compute readiness and exit codes. |
+| [Agent runner](../../src/agent/runner.ts) and [Gemini adapter](../../src/agent/gemini.ts) | Bound model-selected calls, enforce the allowlist, and project validated results for the model. The runner uses the same deterministic evaluator as the controller. |
 
 The contract has several layers:
 
@@ -88,40 +94,17 @@ The contract has several layers:
 Stdio uses newline-delimited messages through process streams; diagnostics use
 stderr. The protocol describes that separation in the
 [transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio).
-The original entry point retains stdio. [src/http.ts](../../src/http.ts) starts
-the independent local endpoint using server SDK `createMcpHandler` and Node
-adapter `toNodeHandler`, reusing monitoring registrations. In-memory transports
-remain test connections. No public deployment is configured.
 
 [OperationsSession](../../src/controller/model.ts) separates connection mechanics
-from the controller/agent runner. Both SDK transports feed the same
-[evaluator](../../src/controller/evaluator.ts). The Gemini adapter exposes static
-function declarations, validates proposed names/arguments locally, and returns
-projected structured results. A model may propose calls and explanations, but
-cannot change the evaluator's thresholds or exit codes.
+from controller and agent logic so both clients can use stdio or HTTP. The model
+can propose tool calls and explanations. Local policy validates the calls, and
+the evaluator owns the readiness decision.
 
 ## Commands
 
-```sh
-npm run build
-node dist/index.js
-```
-
-The second command starts the server, which expects MCP messages on stdin. It
-does not launch a host UI or automatically invoke tools. Prefer the
-[Inspector workflow](../lab-01-mcp-fundamentals.md#optional-mcp-inspector) for
-interactive inspection, or `npm test` for automated sessions.
-
-For a host application that actually discovers and invokes monitoring tools:
-
-```sh
-node dist/controller/cli.js
-node dist/agent/cli.js --mock all --simulate healthy "Check readiness"
-```
-
-For HTTP, start `npm run start:http` separately, then use
-`node dist/controller/cli.js --transport http`. See
-[Lab 4C](../lab-04c-streamable-http.md#commands) for complete local commands.
+Use the [learning guide's command reference](../README.md#commands) for local
+workflows and the [Lab 4C walkthrough](../lab-04c-streamable-http.md#commands)
+for the HTTP listener and its clients.
 
 ## Verification
 
@@ -159,9 +142,12 @@ obtaining a valid measurement are different checks.
 
 ## Limitations
 
-No prompts/resources API, remote endpoint, deployment executor, or production
-orchestrator is provided. The model's explanation is not a policy decision, and
-stateless HTTP exchanges do not supply user identity or authorization.
+Both server entry points currently expose MCP tools. Resource and prompt APIs
+are pending in [Milestone 5](../roadmap.md#current-milestone). The HTTP trust
+boundary is the local machine. Host and Origin checks filter requests from
+local clients. The endpoint has no client authentication. Readiness reports
+are advisory operational evidence. Deployment execution and production
+orchestration are outside the current application.
 
 ## Lessons learned
 
